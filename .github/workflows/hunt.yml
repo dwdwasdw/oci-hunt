@@ -23,7 +23,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install oci==2.195.1
+      - run: pip install -r requirements.txt
       - id: hunt
         run: python hunter_ci.py
         env:
