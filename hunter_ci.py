@@ -120,7 +120,7 @@ def main():
         for att in compute.list_vnic_attachments(comp, instance_id=inst.id).data:
             ip = net.get_vnic(att.vnic_id).data.public_ip or ip
         print("공인 IP:", ip)
-        notify(f"🎉 오라클 무료 서버(mc-server, 2코어/12GB) 자리 잡았어요! 공인 IP: {ip}")
+        notify("🎉 오라클 무료 서버(2코어/12GB) 자리를 잡았어요! 곧 마크 서버를 옮길 준비를 할게요.")  # IP는 단톡방에 안 올림 (Actions 로그에만)
         out("done", "true")
         return
 
