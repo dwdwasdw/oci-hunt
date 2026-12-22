@@ -7,6 +7,7 @@
 - DISCORD_WEBHOOK(선택): 성공하면 공인 IP 를 여기로 알림
 성공하거나 이미 mc-server 가 있으면 GITHUB_OUTPUT 에 done=true 를 남겨 워크플로가 스스로 꺼지게 한다.
 """
+import base64
 import json
 import os
 import sys
@@ -19,6 +20,13 @@ NAME = "mc-server"
 SHAPE = "VM.Standard.A1.Flex"
 OCPUS, MEMORY_GB, BOOT_GB = 2, 12, 100
 ATTEMPTS, GAP = 2, 120
+MC_PORT = 25565  # 마인크래프트 서버 포트
+
+# 오라클 우분투 이미지는 iptables 가 22번 말고 다 막아서, 첫 부팅 때 25565 를 열고 저장한다
+CLOUD_INIT = f"""#!/bin/bash
+iptables -I INPUT 6 -p tcp --dport {MC_PORT} -j ACCEPT
+netfilter-persistent save
+"""
 
 
 def out(key, value):
@@ -66,6 +74,12 @@ def ensure_network(net, comp):
     if sn is None:
         sn = net.create_subnet(oci.core.models.CreateSubnetDetails(compartment_id=comp, vcn_id=vcn.id, cidr_block="10.0.0.0/24", display_name="mc-subnet", dns_label="mcsub", prohibit_public_ip_on_vnic=False)).data
         wait_state(lambda: net.get_subnet(sn.id), "AVAILABLE", 300)
+    sl = net.get_security_list(vcn.default_security_list_id).data
+    rules = list(sl.ingress_security_rules or [])
+    if not any(r.protocol == "6" and r.tcp_options and r.tcp_options.destination_port_range and r.tcp_options.destination_port_range.min <= MC_PORT <= r.tcp_options.destination_port_range.max for r in rules):
+        rules.append(oci.core.models.IngressSecurityRule(protocol="6", source="0.0.0.0/0", description="minecraft",
+            tcp_options=oci.core.models.TcpOptions(destination_port_range=oci.core.models.PortRange(min=MC_PORT, max=MC_PORT))))
+        net.update_security_list(sl.id, oci.core.models.UpdateSecurityListDetails(ingress_security_rules=rules))
     return sn
 
 
@@ -95,7 +109,8 @@ def main():
         shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=OCPUS, memory_in_gbs=MEMORY_GB),
         source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=imgs[0].id, boot_volume_size_in_gbs=BOOT_GB),
         create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=subnet.id, assign_public_ip=True),
-        metadata={"ssh_authorized_keys": os.environ["SSH_PUBLIC_KEY"].strip()},
+        metadata={"ssh_authorized_keys": os.environ["SSH_PUBLIC_KEY"].strip(),
+                  "user_data": base64.b64encode(CLOUD_INIT.encode()).decode()},
     )
 
     for n in range(1, ATTEMPTS + 1):
@@ -109,8 +124,8 @@ def main():
                 print(f"{n}번째 시도: 요청이 너무 많음 → 이번 실행은 여기까지")
                 return
             else:
-                print(f"{n}번째 시도: 다른 오류 {e.status} {e.code}: {e.message}")
-                return
+                # 인증 실패·한도 초과 같은 진짜 오류는 실패로 끝내서 GitHub 가 알려주게 한다
+                sys.exit(f"{n}번째 시도: 다른 오류 {e.status} {e.code}: {e.message}")
             if n < ATTEMPTS:
                 time.sleep(GAP)
             continue
