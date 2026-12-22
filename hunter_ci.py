@@ -1,0 +1,132 @@
+"""GitHub Actions 용: 오라클 무료 ARM 서버(A1.Flex 2 OCPU / 12 GB) 자리 잡기.
+
+워크플로가 5분마다 이 스크립트를 실행하고, 한 번 실행에 ATTEMPTS 번(간격 GAP 초) 시도한다.
+설정은 전부 GitHub Secrets(환경 변수)에서 읽는다. 이 저장소에는 비밀값이 없다.
+- OCI_USER, OCI_TENANCY, OCI_FINGERPRINT, OCI_REGION, OCI_KEY(비밀키 PEM 전체)
+- SSH_PUBLIC_KEY: 서버 접속용 공개키 한 줄
+- DISCORD_WEBHOOK(선택): 성공하면 공인 IP 를 여기로 알림
+성공하거나 이미 mc-server 가 있으면 GITHUB_OUTPUT 에 done=true 를 남겨 워크플로가 스스로 꺼지게 한다.
+"""
+import json
+import os
+import sys
+import time
+import urllib.request
+
+import oci
+
+NAME = "mc-server"
+SHAPE = "VM.Standard.A1.Flex"
+OCPUS, MEMORY_GB, BOOT_GB = 2, 12, 100
+ATTEMPTS, GAP = 2, 120
+
+
+def out(key, value):
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{key}={value}\n")
+
+
+def notify(text):
+    url = os.environ.get("DISCORD_WEBHOOK", "").strip()
+    if not url.startswith("https://"):
+        return
+    body = json.dumps({"content": text, "allowed_mentions": {"parse": []}}).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", "User-Agent": "oci-hunter/1.0"})
+    try:
+        urllib.request.urlopen(req, timeout=15).read()
+    except Exception as e:
+        print("디스코드 알림 실패:", e)
+
+
+def wait_state(get, want, timeout=900):
+    end = time.time() + timeout
+    while time.time() < end:
+        if get().data.lifecycle_state == want:
+            return True
+        time.sleep(5)
+    return False
+
+
+def ensure_network(net, comp):
+    vcn = next((v for v in net.list_vcns(comp).data if v.display_name == "mc-vcn" and v.lifecycle_state == "AVAILABLE"), None)
+    if vcn is None:
+        vcn = net.create_vcn(oci.core.models.CreateVcnDetails(compartment_id=comp, cidr_blocks=["10.0.0.0/16"], display_name="mc-vcn", dns_label="mcvcn")).data
+        wait_state(lambda: net.get_vcn(vcn.id), "AVAILABLE", 300)
+    igw = next((g for g in net.list_internet_gateways(comp, vcn_id=vcn.id).data if g.lifecycle_state == "AVAILABLE"), None)
+    if igw is None:
+        igw = net.create_internet_gateway(oci.core.models.CreateInternetGatewayDetails(compartment_id=comp, vcn_id=vcn.id, is_enabled=True, display_name="mc-igw")).data
+        wait_state(lambda: net.get_internet_gateway(igw.id), "AVAILABLE", 300)
+    rt = net.get_route_table(vcn.default_route_table_id).data
+    if not any(r.destination == "0.0.0.0/0" for r in (rt.route_rules or [])):
+        rules = list(rt.route_rules or []) + [oci.core.models.RouteRule(destination="0.0.0.0/0", destination_type="CIDR_BLOCK", network_entity_id=igw.id)]
+        net.update_route_table(rt.id, oci.core.models.UpdateRouteTableDetails(route_rules=rules))
+    sn = next((s for s in net.list_subnets(comp, vcn_id=vcn.id).data if s.lifecycle_state == "AVAILABLE"), None)
+    if sn is None:
+        sn = net.create_subnet(oci.core.models.CreateSubnetDetails(compartment_id=comp, vcn_id=vcn.id, cidr_block="10.0.0.0/24", display_name="mc-subnet", dns_label="mcsub", prohibit_public_ip_on_vnic=False)).data
+        wait_state(lambda: net.get_subnet(sn.id), "AVAILABLE", 300)
+    return sn
+
+
+def main():
+    config = {
+        "user": os.environ["OCI_USER"], "tenancy": os.environ["OCI_TENANCY"],
+        "fingerprint": os.environ["OCI_FINGERPRINT"], "region": os.environ.get("OCI_REGION", "ap-osaka-1"),
+        "key_content": os.environ["OCI_KEY"],
+    }
+    oci.config.validate_config(config)
+    comp = config["tenancy"]
+    compute = oci.core.ComputeClient(config)
+    net = oci.core.VirtualNetworkClient(config)
+    identity = oci.identity.IdentityClient(config)
+
+    for inst in compute.list_instances(comp, display_name=NAME).data:
+        if inst.lifecycle_state not in ("TERMINATED", "TERMINATING"):
+            print(f"이미 {NAME} 이(가) 있음 ({inst.lifecycle_state}). 끝.")
+            out("done", "true")
+            return
+
+    ad = identity.list_availability_domains(comp).data[0].name
+    subnet = ensure_network(net, comp)
+    imgs = [i for i in compute.list_images(comp, operating_system="Canonical Ubuntu", operating_system_version="24.04", shape=SHAPE, sort_by="TIMECREATED", sort_order="DESC").data if "Minimal" not in i.display_name]
+    details = oci.core.models.LaunchInstanceDetails(
+        compartment_id=comp, availability_domain=ad, display_name=NAME, shape=SHAPE,
+        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=OCPUS, memory_in_gbs=MEMORY_GB),
+        source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=imgs[0].id, boot_volume_size_in_gbs=BOOT_GB),
+        create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=subnet.id, assign_public_ip=True),
+        metadata={"ssh_authorized_keys": os.environ["SSH_PUBLIC_KEY"].strip()},
+    )
+
+    for n in range(1, ATTEMPTS + 1):
+        try:
+            inst = compute.launch_instance(details).data
+        except oci.exceptions.ServiceError as e:
+            msg = (e.message or "").lower()
+            if "capacity" in msg:
+                print(f"{n}번째 시도: 자리 없음")
+            elif e.status == 429:
+                print(f"{n}번째 시도: 요청이 너무 많음 → 이번 실행은 여기까지")
+                return
+            else:
+                print(f"{n}번째 시도: 다른 오류 {e.status} {e.code}: {e.message}")
+                return
+            if n < ATTEMPTS:
+                time.sleep(GAP)
+            continue
+        print("서버 생성 성공! 켜지는 중...")
+        wait_state(lambda: compute.get_instance(inst.id), "RUNNING")
+        ip = None
+        for att in compute.list_vnic_attachments(comp, instance_id=inst.id).data:
+            ip = net.get_vnic(att.vnic_id).data.public_ip or ip
+        print("공인 IP:", ip)
+        notify(f"🎉 오라클 무료 서버(mc-server, 2코어/12GB) 자리 잡았어요! 공인 IP: {ip}")
+        out("done", "true")
+        return
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyError as e:
+        sys.exit(f"Secret 이 빠짐: {e}")
