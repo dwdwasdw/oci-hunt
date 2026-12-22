@@ -4,7 +4,7 @@
 설정은 전부 GitHub Secrets(환경 변수)에서 읽는다. 이 저장소에는 비밀값이 없다.
 - OCI_USER, OCI_TENANCY, OCI_FINGERPRINT, OCI_REGION, OCI_KEY(비밀키 PEM 전체)
 - SSH_PUBLIC_KEY: 서버 접속용 공개키 한 줄
-- DISCORD_WEBHOOK(선택): 성공하면 공인 IP 를 여기로 알림
+- DISCORD_WEBHOOK(선택): 성공하면 여기로 알림 (IP 는 안 보냄, Actions 로그에만 찍힘)
 성공하거나 이미 mc-server 가 있으면 GITHUB_OUTPUT 에 done=true 를 남겨 워크플로가 스스로 꺼지게 한다.
 """
 import base64
@@ -57,6 +57,14 @@ def wait_state(get, want, timeout=900):
     return False
 
 
+def port_open(r):
+    """이 보안 규칙이 어디서든 MC_PORT(TCP) 로 들어오는 걸 이미 허용하는지"""
+    if r.source != "0.0.0.0/0" or r.protocol not in ("6", "all"):
+        return False
+    rng = r.tcp_options.destination_port_range if (r.protocol == "6" and r.tcp_options) else None
+    return rng is None or rng.min <= MC_PORT <= rng.max
+
+
 def ensure_network(net, comp):
     vcn = next((v for v in net.list_vcns(comp).data if v.display_name == "mc-vcn" and v.lifecycle_state == "AVAILABLE"), None)
     if vcn is None:
@@ -76,7 +84,7 @@ def ensure_network(net, comp):
         wait_state(lambda: net.get_subnet(sn.id), "AVAILABLE", 300)
     sl = net.get_security_list(vcn.default_security_list_id).data
     rules = list(sl.ingress_security_rules or [])
-    if not any(r.protocol == "6" and r.tcp_options and r.tcp_options.destination_port_range and r.tcp_options.destination_port_range.min <= MC_PORT <= r.tcp_options.destination_port_range.max for r in rules):
+    if not any(port_open(r) for r in rules):
         rules.append(oci.core.models.IngressSecurityRule(protocol="6", source="0.0.0.0/0", description="minecraft",
             tcp_options=oci.core.models.TcpOptions(destination_port_range=oci.core.models.PortRange(min=MC_PORT, max=MC_PORT))))
         net.update_security_list(sl.id, oci.core.models.UpdateSecurityListDetails(ingress_security_rules=rules))
