@@ -6,7 +6,7 @@
 설정은 전부 GitHub Secrets(환경 변수)에서 읽는다. 이 저장소에는 비밀값이 없다.
 - OCI_USER, OCI_TENANCY, OCI_FINGERPRINT, OCI_REGION, OCI_KEY(비밀키 PEM 전체)
 - SSH_PUBLIC_KEY: 서버 접속용 공개키 한 줄
-- DISCORD_WEBHOOK(선택): 성공하면 여기로 알림 (IP 는 안 보냄, Actions 로그에만 찍힘)
+- DISCORD_WEBHOOK(선택): 성공하면 여기로 알림 (IP 는 안 보냄, 로그에도 안 찍음)
 성공하거나 이미 mc-server 가 있으면 GITHUB_OUTPUT 에 done=true 를 남겨 워크플로가 스스로 꺼지게 한다.
 """
 import base64
@@ -149,11 +149,8 @@ def main():
             continue
         print("서버 생성 성공! 켜지는 중...")
         wait_state(lambda: compute.get_instance(inst.id), "RUNNING")
-        ip = None
-        for att in compute.list_vnic_attachments(comp, instance_id=inst.id).data:
-            ip = net.get_vnic(att.vnic_id).data.public_ip or ip
-        print("공인 IP:", ip)
-        notify("🎉 오라클 무료 서버(2코어/12GB) 자리를 잡았어요! 곧 마크 서버를 옮길 준비를 할게요.")  # IP는 단톡방에 안 올림 (Actions 로그에만)
+        print("공인 IP 는 오라클 콘솔에서 확인 (공개 로그라 여기엔 안 찍음)")
+        notify("🎉 오라클 무료 서버(2코어/12GB) 자리를 잡았어요! 곧 마크 서버를 옮길 준비를 할게요.")  # IP는 단톡방에도 로그에도 안 남김
         out("done", "true")
         return
 
