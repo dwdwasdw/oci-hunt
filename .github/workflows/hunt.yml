@@ -2,7 +2,9 @@ name: oci-hunt
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    # 한 번 실행이 5시간 30분 동안 60초마다 시도한다. 30분마다 깨워서 끊김 없이 이어지게 하고,
+    # concurrency 때문에 실행 중이면 새 실행은 기다렸다가 이어받는다 (겹치지 않음)
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -16,7 +18,7 @@ concurrency:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

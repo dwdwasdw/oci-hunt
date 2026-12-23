@@ -1,6 +1,8 @@
 """GitHub Actions 용: 오라클 무료 ARM 서버(A1.Flex 2 OCPU / 12 GB) 자리 잡기.
 
-워크플로가 5분마다 이 스크립트를 실행하고, 한 번 실행에 ATTEMPTS 번(간격 GAP 초) 시도한다.
+워크플로가 이 스크립트를 실행하면, 한 번 실행 안에서 RUN_SECONDS 동안 GAP(60초)마다 계속 시도한다.
+429(요청 과다)가 뜨면 간격을 60초부터 두 배씩 늘리되 최대 MAX_GAP(5분)까지, 다른 응답이 오면 다시 60초로 돌린다.
+서버를 잡으면 바로 멈춘다. 실행이 겹치지 않게 하는 건 워크플로의 concurrency 가 맡는다.
 설정은 전부 GitHub Secrets(환경 변수)에서 읽는다. 이 저장소에는 비밀값이 없다.
 - OCI_USER, OCI_TENANCY, OCI_FINGERPRINT, OCI_REGION, OCI_KEY(비밀키 PEM 전체)
 - SSH_PUBLIC_KEY: 서버 접속용 공개키 한 줄
@@ -19,7 +21,8 @@ import oci
 NAME = "mc-server"
 SHAPE = "VM.Standard.A1.Flex"
 OCPUS, MEMORY_GB, BOOT_GB = 2, 12, 100
-ATTEMPTS, GAP = 2, 120
+GAP, MAX_GAP = 60, 300          # 기본 간격 60초, 429 때 최대 5분
+RUN_SECONDS = int(os.environ.get("RUN_SECONDS", 5 * 3600 + 30 * 60))  # 한 번 실행 길이 (Actions 6시간 제한 안쪽)
 MC_PORT = 25565  # 마인크래프트 서버 포트
 
 # 오라클 우분투 이미지는 iptables 가 22번 말고 다 막아서, 첫 부팅 때 25565 를 열고 저장한다
@@ -121,21 +124,28 @@ def main():
                   "user_data": base64.b64encode(CLOUD_INIT.encode()).decode()},
     )
 
-    for n in range(1, ATTEMPTS + 1):
+    deadline = time.time() + RUN_SECONDS
+    gap, n, hits = GAP, 0, 0  # hits: 429 연속 횟수
+    while True:
+        n += 1
         try:
             inst = compute.launch_instance(details).data
         except oci.exceptions.ServiceError as e:
             msg = (e.message or "").lower()
-            if "capacity" in msg:
+            if e.status == 429:
+                gap = min(GAP * 2 ** hits, MAX_GAP)  # 60 → 120 → 240 → 300 → 300 ...
+                hits += 1
+                print(f"{n}번째 시도: 요청이 너무 많음 → {gap}초 쉬고 다시")
+            elif "capacity" in msg:
+                gap, hits = GAP, 0
                 print(f"{n}번째 시도: 자리 없음")
-            elif e.status == 429:
-                print(f"{n}번째 시도: 요청이 너무 많음 → 이번 실행은 여기까지")
-                return
             else:
                 # 인증 실패·한도 초과 같은 진짜 오류는 실패로 끝내서 GitHub 가 알려주게 한다
                 sys.exit(f"{n}번째 시도: 다른 오류 {e.status} {e.code}: {e.message}")
-            if n < ATTEMPTS:
-                time.sleep(GAP)
+            if time.time() + gap > deadline:
+                print("이번 실행 시간 끝. 다음 실행이 이어서 한다.")
+                return
+            time.sleep(gap)
             continue
         print("서버 생성 성공! 켜지는 중...")
         wait_state(lambda: compute.get_instance(inst.id), "RUNNING")
