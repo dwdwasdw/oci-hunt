@@ -2,6 +2,7 @@
 
 워크플로가 이 스크립트를 실행하면, 한 번 실행 안에서 RUN_SECONDS 동안 GAP(60초)마다 계속 시도한다.
 429(요청 과다)가 뜨면 간격을 60초부터 두 배씩 늘리되 최대 MAX_GAP(5분)까지, 다른 응답이 오면 다시 60초로 돌린다.
+오라클 쪽 일시 오류(5xx)도 같은 간격으로 쉬었다가, 그 사이 서버가 만들어지지 않았는지 확인하고 다시 시도한다.
 서버를 잡으면 바로 멈춘다. 실행이 겹치지 않게 하는 건 워크플로의 concurrency 가 맡는다.
 설정은 전부 GitHub Secrets(환경 변수)에서 읽는다. 이 저장소에는 비밀값이 없다.
 - OCI_USER, OCI_TENANCY, OCI_FINGERPRINT, OCI_REGION, OCI_KEY(비밀키 PEM 전체)
@@ -22,6 +23,7 @@ NAME = "mc-server"
 SHAPE = "VM.Standard.A1.Flex"
 OCPUS, MEMORY_GB, BOOT_GB = 2, 12, 100
 GAP, MAX_GAP = 60, 300          # 기본 간격 60초, 429 때 최대 5분
+MAX_5XX = 12                    # 5xx 가 이만큼 연속이면 일시 오류가 아니라고 보고 실패로 끝낸다
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", 5 * 3600 + 30 * 60))  # 한 번 실행 길이 (Actions 6시간 제한 안쪽)
 MC_PORT = 25565  # 마인크래프트 서버 포트
 
@@ -94,6 +96,12 @@ def ensure_network(net, comp):
     return sn
 
 
+def find_server(compute, comp):
+    """살아 있는 mc-server 가 있으면 돌려준다"""
+    return next((i for i in compute.list_instances(comp, display_name=NAME).data
+                 if i.lifecycle_state not in ("TERMINATED", "TERMINATING")), None)
+
+
 def main():
     config = {
         "user": os.environ["OCI_USER"], "tenancy": os.environ["OCI_TENANCY"],
@@ -106,11 +114,11 @@ def main():
     net = oci.core.VirtualNetworkClient(config)
     identity = oci.identity.IdentityClient(config)
 
-    for inst in compute.list_instances(comp, display_name=NAME).data:
-        if inst.lifecycle_state not in ("TERMINATED", "TERMINATING"):
-            print(f"이미 {NAME} 이(가) 있음 ({inst.lifecycle_state}). 끝.")
-            out("done", "true")
-            return
+    inst = find_server(compute, comp)
+    if inst:
+        print(f"이미 {NAME} 이(가) 있음 ({inst.lifecycle_state}). 끝.")
+        out("done", "true")
+        return
 
     ad = identity.list_availability_domains(comp).data[0].name
     subnet = ensure_network(net, comp)
@@ -126,19 +134,28 @@ def main():
 
     deadline = time.time() + RUN_SECONDS
     gap, n, hits = GAP, 0, 0  # hits: 429 연속 횟수
+    errors = 0        # 5xx 연속 횟수
+    recheck = False   # 5xx 는 실제로는 만들어졌을 수도 있어서, 두 대가 되지 않게 먼저 확인한다
     while True:
         n += 1
         try:
-            inst = compute.launch_instance(details).data
+            inst = find_server(compute, comp) if recheck else None
+            recheck = False
+            if inst is None:
+                inst = compute.launch_instance(details).data
         except oci.exceptions.ServiceError as e:
             msg = (e.message or "").lower()
             if e.status == 429:
                 gap = min(GAP * 2 ** hits, MAX_GAP)  # 60 → 120 → 240 → 300 → 300 ...
-                hits += 1
+                hits, errors = hits + 1, 0
                 print(f"{n}번째 시도: 요청이 너무 많음 → {gap}초 쉬고 다시")
             elif "capacity" in msg:
-                gap, hits = GAP, 0
+                gap, hits, errors = GAP, 0, 0
                 print(f"{n}번째 시도: 자리 없음")
+            elif e.status >= 500 and errors + 1 < MAX_5XX:
+                gap = min(GAP * 2 ** errors, MAX_GAP)
+                hits, errors, recheck = 0, errors + 1, True
+                print(f"{n}번째 시도: 오라클 쪽 일시 오류 {e.status} {e.code} → {gap}초 쉬고 다시")
             else:
                 # 인증 실패·한도 초과 같은 진짜 오류는 실패로 끝내서 GitHub 가 알려주게 한다
                 sys.exit(f"{n}번째 시도: 다른 오류 {e.status} {e.code}: {e.message}")
