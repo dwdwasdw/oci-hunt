@@ -2,6 +2,7 @@
 
 워크플로가 이 스크립트를 실행하면, 한 번 실행 안에서 RUN_SECONDS 동안 GAP(60초)마다 계속 시도한다.
 429(요청 과다)가 뜨면 간격을 60초부터 두 배씩 늘리되 최대 MAX_GAP(5분)까지, 다른 응답이 오면 다시 60초로 돌린다.
+오라클 쪽 일시 오류(5xx)나 연결 끊김도 쉬었다가 다시 시도한다. 인증 실패·한도 초과 같은 오류만 실패로 끝난다.
 서버를 잡으면 바로 멈춘다. 실행이 겹치지 않게 하는 건 워크플로의 concurrency 가 맡는다.
 설정은 전부 GitHub Secrets(환경 변수)에서 읽는다. 이 저장소에는 비밀값이 없다.
 - OCI_USER, OCI_TENANCY, OCI_FINGERPRINT, OCI_REGION, OCI_KEY(비밀키 PEM 전체)
@@ -94,6 +95,37 @@ def ensure_network(net, comp):
     return sn
 
 
+CONNECTION_ERRORS = (oci.exceptions.RequestException, oci.exceptions.ConnectTimeout)
+
+
+def temporary(e):
+    """다시 시도하면 풀릴 수 있는 오류인지 (요청 과다, 오라클 내부 오류, 연결 끊김)"""
+    return isinstance(e, CONNECTION_ERRORS) or e.status == 429 or e.status >= 500
+
+
+def describe(e):
+    return f"{e.status} {e.code}" if isinstance(e, oci.exceptions.ServiceError) else type(e).__name__
+
+
+def find_server(compute, comp):
+    return next((i for i in compute.list_instances(comp, display_name=NAME).data
+                 if i.lifecycle_state not in ("TERMINATED", "TERMINATING")), None)
+
+
+def launch_details(compute, net, identity, comp):
+    ad = identity.list_availability_domains(comp).data[0].name
+    subnet = ensure_network(net, comp)
+    imgs = [i for i in compute.list_images(comp, operating_system="Canonical Ubuntu", operating_system_version="24.04", shape=SHAPE, sort_by="TIMECREATED", sort_order="DESC").data if "Minimal" not in i.display_name]
+    return oci.core.models.LaunchInstanceDetails(
+        compartment_id=comp, availability_domain=ad, display_name=NAME, shape=SHAPE,
+        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=OCPUS, memory_in_gbs=MEMORY_GB),
+        source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=imgs[0].id, boot_volume_size_in_gbs=BOOT_GB),
+        create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=subnet.id, assign_public_ip=True),
+        metadata={"ssh_authorized_keys": os.environ["SSH_PUBLIC_KEY"].strip(),
+                  "user_data": base64.b64encode(CLOUD_INIT.encode()).decode()},
+    )
+
+
 def main():
     config = {
         "user": os.environ["OCI_USER"], "tenancy": os.environ["OCI_TENANCY"],
@@ -106,49 +138,67 @@ def main():
     net = oci.core.VirtualNetworkClient(config)
     identity = oci.identity.IdentityClient(config)
 
-    for inst in compute.list_instances(comp, display_name=NAME).data:
-        if inst.lifecycle_state not in ("TERMINATED", "TERMINATING"):
-            print(f"이미 {NAME} 이(가) 있음 ({inst.lifecycle_state}). 끝.")
-            out("done", "true")
-            return
-
-    ad = identity.list_availability_domains(comp).data[0].name
-    subnet = ensure_network(net, comp)
-    imgs = [i for i in compute.list_images(comp, operating_system="Canonical Ubuntu", operating_system_version="24.04", shape=SHAPE, sort_by="TIMECREATED", sort_order="DESC").data if "Minimal" not in i.display_name]
-    details = oci.core.models.LaunchInstanceDetails(
-        compartment_id=comp, availability_domain=ad, display_name=NAME, shape=SHAPE,
-        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=OCPUS, memory_in_gbs=MEMORY_GB),
-        source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=imgs[0].id, boot_volume_size_in_gbs=BOOT_GB),
-        create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=subnet.id, assign_public_ip=True),
-        metadata={"ssh_authorized_keys": os.environ["SSH_PUBLIC_KEY"].strip(),
-                  "user_data": base64.b64encode(CLOUD_INIT.encode()).decode()},
-    )
-
     deadline = time.time() + RUN_SECONDS
+    while True:
+        try:
+            inst = find_server(compute, comp)
+            if inst:
+                print(f"이미 {NAME} 이(가) 있음 ({inst.lifecycle_state}). 끝.")
+                out("done", "true")
+                return
+            details = launch_details(compute, net, identity, comp)
+            break
+        except (oci.exceptions.ServiceError, *CONNECTION_ERRORS) as e:
+            if not temporary(e):
+                raise
+            if time.time() + GAP > deadline:
+                sys.exit(f"준비 단계에서 오류가 계속됨: {describe(e)}")
+            print(f"준비 중 일시 오류 {describe(e)} → {GAP}초 쉬고 다시")
+            time.sleep(GAP)
+
     gap, n, hits = GAP, 0, 0  # hits: 429 연속 횟수
+    unsure = False    # 직전 요청이 일시 오류로 끝나서, 서버가 실제로 만들어졌는지 모르는 상태
+    answered = False  # "자리 없음"이나 429 같은 정상 응답을 한 번이라도 받았는지
     while True:
         n += 1
         try:
-            inst = compute.launch_instance(details).data
-        except oci.exceptions.ServiceError as e:
-            msg = (e.message or "").lower()
-            if e.status == 429:
+            # 오류로 보였어도 서버는 만들어졌을 수 있다. 두 대가 생기지 않게 먼저 확인한다
+            inst = find_server(compute, comp) if unsure else None
+            if inst is None:
+                try:
+                    inst = compute.launch_instance(details).data
+                except (oci.exceptions.ServiceError, *CONNECTION_ERRORS) as e:
+                    refused = isinstance(e, oci.exceptions.ServiceError) and (e.status < 500 or "capacity" in (e.message or "").lower())
+                    unsure = not refused
+                    raise
+        except (oci.exceptions.ServiceError, *CONNECTION_ERRORS) as e:
+            msg = (getattr(e, "message", "") or "").lower()
+            if isinstance(e, oci.exceptions.ServiceError) and e.status == 429:
                 gap = min(GAP * 2 ** hits, MAX_GAP)  # 60 → 120 → 240 → 300 → 300 ...
                 hits += 1
+                answered = True
                 print(f"{n}번째 시도: 요청이 너무 많음 → {gap}초 쉬고 다시")
-            elif "capacity" in msg:
-                gap, hits = GAP, 0
+            elif isinstance(e, oci.exceptions.ServiceError) and "capacity" in msg:
+                gap, hits, answered = GAP, 0, True
                 print(f"{n}번째 시도: 자리 없음")
+            elif temporary(e):
+                gap, hits = GAP, 0
+                print(f"{n}번째 시도: 일시 오류 {describe(e)} → {gap}초 쉬고 다시")
             else:
                 # 인증 실패·한도 초과 같은 진짜 오류는 실패로 끝내서 GitHub 가 알려주게 한다
                 sys.exit(f"{n}번째 시도: 다른 오류 {e.status} {e.code}: {e.message}")
             if time.time() + gap > deadline:
+                if not answered:
+                    sys.exit("이번 실행 내내 일시 오류만 나왔다. 오라클 상태를 확인해야 한다.")
                 print("이번 실행 시간 끝. 다음 실행이 이어서 한다.")
                 return
             time.sleep(gap)
             continue
         print("서버 생성 성공! 켜지는 중...")
-        wait_state(lambda: compute.get_instance(inst.id), "RUNNING")
+        try:
+            wait_state(lambda: compute.get_instance(inst.id), "RUNNING")
+        except (oci.exceptions.ServiceError, *CONNECTION_ERRORS) as e:
+            print(f"켜지는지 확인하다 오류 {describe(e)}. 서버는 이미 만들어졌으니 계속한다.")
         print("공인 IP 는 오라클 콘솔에서 확인 (공개 로그라 여기엔 안 찍음)")
         notify("🎉 오라클 무료 서버(2코어/12GB) 자리를 잡았어요! 곧 마크 서버를 옮길 준비를 할게요.")  # IP는 단톡방에도 로그에도 안 남김
         out("done", "true")
